@@ -153,7 +153,13 @@ Item {
             coverSpin.rotation = 0
             return
         }
-        if (!Player.playing || spinAnimation.running)
+        // 暂停要真的停下：只 return 会让无限动画一直转下去，渲染线程每帧都被唤醒，
+        // 界面看着静止却在持续占 CPU。停在当前角度，恢复播放时再从那里续转。
+        if (!Player.playing) {
+            spinAnimation.stop()
+            return
+        }
+        if (spinAnimation.running)
             return
         // 从当前角度接着转：暂停/恢复时不会跳回 0 度
         spinAnimation.from = coverSpin.rotation

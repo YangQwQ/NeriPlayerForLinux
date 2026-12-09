@@ -303,7 +303,9 @@ Window {
     property Timer showFallback: Timer {
         interval: 120
         repeat: true
-        running: !win.visible && !win._closing
+        // 功能关闭时 shouldShow 恒为 false，showOnce() 每次都直接返回；此时再以 8Hz
+        // 空转只是白白占用 CPU。只有「开关已开、且窗口还没显示出来」才需要兜底。
+        running: !win.visible && !win._closing && win.enabledSetting
         onTriggered: win.showOnce()
     }
 
