@@ -64,11 +64,25 @@ QtObject {
     property real _pendingSeekStartedAt: 0
     readonly property real _pendingSeekTimeoutMs: 6000
 
+    /**
+     * 哪些界面真的需要 30Hz 的平滑进度。
+     *
+     * 平滑时钟每 33ms 写一次 smoothPositionMs，而该属性被进度条、时间文本与逐字高亮
+     * 绑定；每写一次都会让这些绑定重新求值，进而把整窗场景标脏重绘，整块界面因此跟着
+     * 每帧重新渲染。
+     *
+     * 只有两类界面确实需要它：播放页（逐字高亮、可拖动进度条）与悬浮歌词（逐字滚动）。
+     * 停在其它页面时，底部迷你播放条和列表里的进度跟 4Hz 的后端快照就够，一秒几次的
+     * 进位看不出来，不值得为此让整个窗口每帧重绘。
+     */
+    readonly property bool smoothClockNeeded: player.playing
+                                              && (Nav.currentName === "nowplaying"
+                                                  || Settings.get("floatingLyricsEnabled", false) === true)
+
     property Timer smoothTimer: Timer {
         interval: 33
         repeat: true
-        // 时长未知（直播/流）时也推进，只是不做上界夹取
-        running: player.playing
+        running: player.smoothClockNeeded
         onTriggered: player._advanceSmoothPosition()
     }
 
@@ -106,6 +120,16 @@ QtObject {
 
     onSpeedChanged: {
         if (playing) {
+            _smoothBaseMs = smoothPositionMs
+            _smoothBaseStamp = Date.now()
+        }
+    }
+
+    // 平滑时钟是按需启停的：停用期间基准时间戳不再推进，若启用时还沿用旧戳，
+    // 第一次推进会把「停用时长」整段算进进度，位置会突然往前跳一大截。
+    // 启用/停用的瞬间都把基准对齐到当前值，续算才是连续的。
+    onSmoothClockNeededChanged: {
+        if (smoothClockNeeded) {
             _smoothBaseMs = smoothPositionMs
             _smoothBaseStamp = Date.now()
         }
