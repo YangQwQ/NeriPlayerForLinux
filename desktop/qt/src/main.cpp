@@ -247,6 +247,13 @@ int main(int argc, char *argv[])
     WindowDrag windowDrag;
     LayerShellHelper layerShell;
     QQmlEngine engine;
+    // QML 的 Qt.quit() 只发出 QQmlEngine::quit 信号，把它接到 QCoreApplication::quit
+    // 是 QQmlApplicationEngine 在构造时做的事；这里用的是手动创建的引擎，缺了这条连接
+    // Qt.quit() 就没有接收者，事件循环只能靠 lastWindowClosed 退出。而主窗口收进托盘后
+    // 已是隐藏状态，close() 不再发出该信号，托盘菜单的「退出」因此失效。
+    // 用队列连接：quitApp() 正在销毁发起调用的辅助窗口，退出排到本次调用栈之后再执行。
+    QObject::connect(&engine, &QQmlEngine::quit, &app, &QCoreApplication::quit,
+                     Qt::QueuedConnection);
     engine.rootContext()->setContextProperty(QStringLiteral("Backend"), &backend);
     engine.rootContext()->setContextProperty(QStringLiteral("SystemTheme"), &systemTheme);
     engine.rootContext()->setContextProperty(QStringLiteral("WindowDrag"), &windowDrag);
