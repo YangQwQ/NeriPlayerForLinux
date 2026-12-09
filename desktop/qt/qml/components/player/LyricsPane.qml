@@ -35,6 +35,10 @@ Item {
 
     // 只把「真的在动」的鼠标算作活动：歌词重排时 Qt 会向静止的指针补发 hover 事件，
     // 若不过滤，控制条会被反复唤醒、永远不自动隐藏。
+    //
+    // 坐标必须是 pane 坐标系（不是行内局部坐标）：自动滚动时行在指针底下上移，
+    // 同一个行的局部 y 会随内容位移变化，按局部坐标比对会让「歌词滚动」被当成
+    // 「鼠标移动」，控制条就在指针不动的情况下反复弹出。
     property real _lastMouseX: -9999
     property real _lastMouseY: -9999
 
@@ -595,7 +599,10 @@ Item {
                 onClicked: Player.seekTo(lineDelegate.modelData.timeMs)
                 onPressed: pane.activity()
                 onPositionChanged: function(mouse) {
-                    pane.reportMouseActivity(mouse.x, mouse.y)
+                    // 用窗口坐标而不是行内坐标：歌词自动滚动时行本身在移动，局部坐标
+                    // 会跟着变，静止的指针就会被误判成「鼠标在动」，控制条随之反复弹出。
+                    const point = mapToItem(null, mouse.x, mouse.y)
+                    pane.reportMouseActivity(point.x, point.y)
                 }
                 // 同页面跟踪层：行布局变化会产生 hover entered 噪声，不当作活动
                 onEntered: {
