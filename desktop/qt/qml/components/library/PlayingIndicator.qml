@@ -7,6 +7,13 @@ Item {
     id: root
 
     property bool playing: true
+    /**
+     * 只有真正显示时才做跳动动画。
+     *
+     * 调用方用 `visible: root.playing && Player.playing` 控制是否出现，但 visible 变 false
+     * 并不会销毁实例，动画若不绑可见性会继续每帧改 height，持续唤醒渲染线程。
+     */
+    readonly property bool _animating: root.playing && root.visible
     property color color: Theme.primary
     property real barWidth: 3
     property real barSpacing: 2
@@ -38,7 +45,7 @@ Item {
                     height: parent.height * 0.55
 
                     SequentialAnimation on height {
-                        running: root.playing
+                        running: root._animating
                         loops: Animation.Infinite
                         NumberAnimation {
                             to: parent.height * 0.95
