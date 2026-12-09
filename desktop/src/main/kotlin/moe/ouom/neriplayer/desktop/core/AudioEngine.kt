@@ -32,6 +32,9 @@ data class AudioInput(
 ) {
     val target: String get() = path ?: url.orEmpty()
 
+    /** 是否走网络直链（而不是本地文件）。决定能不能给 ffmpeg 挂 http 协议专属选项。 */
+    val isRemote: Boolean get() = path == null && !url.isNullOrBlank()
+
     fun displayTarget(): String = path?.substringAfterLast('/') ?: url.orEmpty().substringAfterLast('/')
 }
 
@@ -132,6 +135,15 @@ internal enum class SeekMode { Input, Decode }
  * 值得这样兜底，更远的失败应当直接上报，由上层重新解析音源（换一条新直链）再试。
  */
 private const val DECODE_SEEK_MAX_START_MS = 120_000L
+
+/**
+ * 同一条流水线允许的 HTTP 重连续传次数。
+ *
+ * CDN 对长音频偶发提前掐断，截断点每首歌不同；重连续读能把整首补完。上限留一点余量覆盖
+ * 网络抖动，但不能无限重连：地址彻底失效时应当尽快交给上层换源，而不是挂在这里慢慢耗。
+ */
+private const val MAX_HTTP_RECONNECTS = 8
+
 object FfmpegSupport {
     val available: Boolean by lazy {
         runCatching {
@@ -164,6 +176,31 @@ object FfmpegSupport {
         val seconds = text.toDoubleOrNull() ?: return@runCatching 0L
         (seconds * 1000.0).toLong()
     }.getOrDefault(0L)
+
+    /**
+     * 当前 ffmpeg 的 http 协议支持哪些 AVOption。
+     *
+     * 重连相关的选项是分版本陆续加进来的（`reconnect_on_network_error`、`reconnect_max_retries`
+     * 都是较新版本才有的）。给不认识的版本硬挂上去，ffmpeg 会直接以
+     * `Option reconnect not found` 拒绝打开输入 —— 那不是少个特性，而是整首歌都播不了。
+     * 所以这里先枚举一次，只下发这个 ffmpeg 真正认识的选项。
+     */
+    private val httpProtocolOptions: Set<String> by lazy {
+        runCatching {
+            val process = ProcessBuilder("ffmpeg", "-hide_banner", "-h", "protocol=http")
+                .redirectErrorStream(true)
+                .start()
+            val text = process.inputStream.readBytes().decodeToString()
+            process.waitFor()
+            Regex("(?m)^\\s*-(\\w+)\\s+<")
+                .findAll(text)
+                .map { it.groupValues[1] }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    /** 该 ffmpeg 是否支持名为 [name] 的 http 协议选项。 */
+    fun supportsHttpOption(name: String): Boolean = name in httpProtocolOptions
 }
 
 /** 主播放引擎：ffmpeg 解码为 PCM，Java Sound 输出。支持变速、变调、响度与均衡器。 */
@@ -696,6 +733,15 @@ class FfmpegAudioEngine : AudioEngine {
         val command = mutableListOf(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         )
+        // 远端直链（网易云 CDN 等）会把长音频传到一半就断开长连接：ffmpeg 读到半截报
+        // `Stream ends prematurely` 后 EOF，听起来就是「播到一半顿一下」。这不是播放结束，
+        // 让 ffmpeg 在断点处按 Range 重连续读即可，听感上只剩一次极短的停顿。
+        //
+        // 两条约束决定了这组选项不能无条件加：
+        // - `-reconnect` 是 http 协议私有选项，挂到本地文件输入上会得到
+        //   `Option reconnect not found` 并直接打不开文件，所以只给远端输入；
+        // - 这些选项是分版本加进 ffmpeg 的，硬挂到老版本同样会因未知选项而开不了输入，
+        //   所以按 [FfmpegSupport.supportsHttpOption] 过滤。
         val seekArgs = if (startMs > 0) {
             listOf("-ss", "%.3f".format(startMs / 1000.0))
         } else {
@@ -706,6 +752,9 @@ class FfmpegAudioEngine : AudioEngine {
         // 遇到流截断并直接 EOF。解码侧 -ss（-i 之后）先把流按顺序读，慢但只需要最普通的请求，
         // 因此作为定位失败后的回退。
         if (seekMode == SeekMode.Input) command += seekArgs
+        if (input.isRemote) {
+            command += reconnectOptions()
+        }
         if (input.headers.isNotEmpty()) {
             command += listOf(
                 "-headers",
@@ -722,6 +771,29 @@ class FfmpegAudioEngine : AudioEngine {
         }
         command += listOf("-f", "s16le", "-ac", CHANNELS.toString(), "-ar", SAMPLE_RATE.toString(), "-")
         return command
+    }
+
+    /**
+     * 远端直链的 HTTP 重连续传参数（只包含当前 ffmpeg 认识的选项）。
+     *
+     * `-reconnect_at_eof` 必须显式关掉：真正的播完也表现为 EOF，末尾该不该算播放结束由
+     * [PlaybackEndPolicy] 判定，在这里再连一次只会把「已经播完」拖成一次多余的等待。
+     */
+    private fun reconnectOptions(): List<String> {
+        val wanted = linkedMapOf(
+            "reconnect" to "1",
+            "reconnect_streamed" to "1",
+            "reconnect_at_eof" to "0",
+            "reconnect_on_network_error" to "1",
+            // CDN 掐断后重新拿地址时可能已经是另一个节点，4xx/5xx 也值得重试一次
+            "reconnect_on_http_error" to "4xx,5xx",
+            "reconnect_delay_max" to "5",
+            "reconnect_max_retries" to MAX_HTTP_RECONNECTS.toString(),
+        )
+        val supported = wanted.filterKeys { FfmpegSupport.supportsHttpOption(it) }
+        // 兜底：连 `-reconnect` 本身都不认识的 ffmpeg 就一条都不下发，保持旧行为
+        if ("reconnect" !in supported) return emptyList()
+        return supported.flatMap { (name, value) -> listOf("-$name", value) }
     }
 
     private fun startPipeline(
