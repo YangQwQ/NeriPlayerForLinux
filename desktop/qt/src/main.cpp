@@ -18,6 +18,7 @@
 #include <QQmlEngine>
 #include <QQuickWindow>
 #include <QWheelEvent>
+#include <QStyleHints>
 #include <QTimer>
 #include <QVariant>
 
@@ -98,26 +99,21 @@ void applyManualUiScale()
 } // namespace
 
 /**
- * 触摸板/滚轮滚动倍率。
+ * 触摸板滚动的像素放大。
  *
- * 实测本机 KDE Wayland + 触摸板的滚轮事件：
- *   angleDelta.y = -106, pixelDelta.y = -9, phase = ScrollUpdate,
- *   source = MouseEventSynthesizedBySystem
+ * 触摸板事件带 pixelDelta 与滚动相位，QQuickFlickable 走 `drag()` 分支、按原始像素位移
+ * 直接拖动，Qt 没有为这条路径提供倍率开关（`wheelScrollLines` 只影响鼠标那条
+ * angleDelta 分支）。本机触摸板单帧 pixelDelta 约为 9，位移过小，需要在事件层放大。
  *
- * Qt 的 Flickable（qquickflickable.cpp:1751）这样分支：
- *   if (source == NotSynthesized || pixelDelta.isNull() || phase == NoScrollPhase)
- *       → 用 angleDelta（受 QStyleHints::wheelScrollLines 影响）
- *   else
- *       → 用 pixelDelta（按像素，忽略 wheelScrollLines）
- * 本机三个条件全为假，走 pixelDelta 分支，所以调 wheelScrollLines 对触摸板无效。
- *
- * 处理方式：在原事件上就地放大增量（不新建事件、不重新投递，避免重入与无限放大），
- * 这样 Qt 后续的分支判断、惯性计算都按放大后的值进行。
+ * 只处理触摸板：传统滚轮（无 pixelDelta、无相位）不在这里改，它的距离由
+ * `QStyleHints::wheelScrollLines` 决定。两者绝不能混用同一个倍率——
+ * 鼠标走的是「每次事件起一段动画、未完成就被下一次 reset」的路径，
+ * 凭空放大它的增量会让动画目标越过可滚动范围，在边缘反复回弹。
  */
-class WheelScaleFilter : public QObject
+class TouchpadWheelScale : public QObject
 {
 public:
-    explicit WheelScaleFilter(qreal scale, QObject *parent = nullptr)
+    explicit TouchpadWheelScale(qreal scale, QObject *parent = nullptr)
         : QObject(parent), m_scale(scale) {}
 
 protected:
@@ -127,16 +123,14 @@ protected:
             return QObject::eventFilter(obj, event);
 
         auto *wheel = static_cast<QWheelEvent *>(event);
-        if (wheel->pixelDelta().isNull() && wheel->angleDelta().isNull())
+        // 传统滚轮：交给 wheelScrollLines，不在这里改
+        if (wheel->pixelDelta().isNull() || wheel->phase() == Qt::NoScrollPhase)
             return QObject::eventFilter(obj, event);
 
-        // 就地改写：把原事件的内容替换为放大后的值。
-        // 用 placement new 在同一块内存重建（QWheelEvent 无 setter），
-        // 之后不删除也不投递，事件继续沿原有路径传递，因此不会重入。
         const QPointF pos = wheel->position();
         const QPointF gpos = wheel->globalPosition();
         const QPoint pixelDelta = wheel->pixelDelta() * m_scale;
-        const QPoint angleDelta = wheel->angleDelta() * m_scale;
+        const QPoint angleDelta = wheel->angleDelta();
         const Qt::MouseButtons buttons = wheel->buttons();
         const Qt::KeyboardModifiers modifiers = wheel->modifiers();
         const Qt::ScrollPhase phase = wheel->phase();
@@ -147,7 +141,6 @@ protected:
         wheel->~QWheelEvent();
         new (wheel) QWheelEvent(pos, gpos, pixelDelta, angleDelta, buttons,
                                 modifiers, phase, inverted, source, device);
-        // 保持 spontaneous 标记，否则 Qt 会当成非真实输入处理
         return QObject::eventFilter(obj, event);
     }
 
@@ -165,9 +158,22 @@ int main(int argc, char *argv[])
     QGuiApplication::setApplicationVersion(QStringLiteral(NERIPLAYER_VERSION));
     QGuiApplication::setDesktopFileName(QStringLiteral("neriplayer"));
 
-    // 触摸板/滚轮滚动倍率（触摸板实际位移远小于桌面阅读需求，这里整体放大）。
-    WheelScaleFilter wheelScale(8.0);
-    app.installEventFilter(&wheelScale);
+    // 鼠标滚轮每格的滚动距离走 Qt 的官方口径：QStyleHints::wheelScrollLines。
+    //
+    // 为什么不自己放大事件增量：QQuickFlickable::wheelEvent() 对「无相位、无 pixelDelta」的
+    // 传统滚轮是**动画驱动**的 —— 每次事件用 timeline.moveBy(...) 起一段约
+    // 3*fixupDuration/4（300ms）的动画，并把 fixingUp 置为 true。这段动画没跑完时再来
+    // 一个滚轮事件，会先 resetTimeline 再从当前位置重起，位移不叠加，表现为
+    // 「滚一下动一点，然后怎么滚都不动」。触摸板事件带 pixelDelta 与滚动相位，走的是
+    // 直接拖动分支，因此同样操作一切正常。
+    // 放大增量只会让每一动画走得更远，既解决不了 reset，又因为一次跨过可滚动范围
+    // 而在边缘反复回弹。Qt 为此提供的正式开关就是 wheelScrollLines：
+    // 源码里距离按 -angleDelta/120 * (-wheelScrollLines()*24) 计算，行数直接决定每格位移。
+    QGuiApplication::styleHints()->setWheelScrollLines(6);
+
+    // 触摸板单帧像素位移很小，在事件层放大（详见 TouchpadWheelScale 注释）。
+    TouchpadWheelScale touchpadWheelScale(8.0);
+    app.installEventFilter(&touchpadWheelScale);
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("NeriPlayer Qt 前端"));
